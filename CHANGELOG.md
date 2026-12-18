@@ -24,6 +24,7 @@ Laravel now retries reads and writes once on a new connection if the database co
 
 * `update!` and `UpdateBuilder` now keep an explicit `updated_at` value even when it equals the value the model already holds, instead of replacing it with the current time.
 * Scoped futures and panic-catching wrappers now keep large futures off the stack in debug builds, preventing stack overflows on 2 MiB worker and test threads when running scheduled tasks, nested `Context::scope` calls, or synchronous queue jobs.
+* `#[derive(Section)]` fields combining `separator` with a string `default` now split the default on the separator instead of failing to compile.
 
 ## [v0.4.0](https://github.com/laravel/rust-framework/compare/v0.3.0...v0.4.0) - 2026-12-16
 
