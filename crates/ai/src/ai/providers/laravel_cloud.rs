@@ -18,6 +18,7 @@ use crate::ai::error::UnsupportedAttachment;
 use crate::ai::message::{AttachmentSource, ContentPart, Message, Role};
 use crate::ai::provider::{ClassificationProvider, EmbeddingProvider, TextProvider};
 use crate::ai::step::{ProviderOptions, StepEvent, StepRequest, StepResponse, StepStream};
+use crate::ai::tool::ToolDefinition;
 use crate::{Error, Result};
 
 pub(crate) struct LaravelCloudProvider {
@@ -71,13 +72,8 @@ impl LaravelCloudProvider {
         }
     }
 
-    fn classification_endpoint(&self, model: &str) -> String {
-        let lower = model.to_ascii_lowercase();
-        if lower.starts_with("typesafe/") || lower.starts_with("jev") {
-            format!("{}/v1/typesafe/v1/evaluate", self.root_url)
-        } else {
-            format!("{}/v1/cloudflare/v1/evaluate", self.root_url)
-        }
+    fn classification_endpoint(&self) -> String {
+        format!("{}/v1/cloudflare/v1/evaluate", self.root_url)
     }
 }
 
@@ -93,7 +89,8 @@ impl ClassificationProvider for LaravelCloudProvider {
                     self.name
                 ))
             })?;
-            let endpoint = self.classification_endpoint(&request.model);
+            validate_classification_input(&self.name, request)?;
+            let endpoint = self.classification_endpoint();
             let body = encode_evaluate_body(&self.name, request)?;
             send_evaluate_request(&self.name, &endpoint, api_key, &self.headers, request, body).await
         })
@@ -187,6 +184,7 @@ fn embedding_body(provider: &str, request: &EmbeddingRequest) -> Result<Map<Stri
 impl TextProvider for LaravelCloudProvider {
     async fn generate_step(&self, request: &StepRequest) -> Result<StepResponse> {
         validate_attachments(&self.name, &request.messages)?;
+        validate_tools(&request.tools)?;
 
         let requested_model = request.model.clone();
         if uses_anthropic(&requested_model) {
@@ -205,6 +203,7 @@ impl TextProvider for LaravelCloudProvider {
 
     async fn stream_step(&self, request: &StepRequest) -> Result<StepStream> {
         validate_attachments(&self.name, &request.messages)?;
+        validate_tools(&request.tools)?;
 
         let requested_model = request.model.clone();
         if uses_anthropic(&requested_model) {
@@ -273,6 +272,48 @@ fn validate_attachments(provider: &str, messages: &[Message]) -> Result<()> {
                     "The Laravel Cloud AI gateway does not support remote file URLs. Attach the file contents instead.",
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_tools(tools: &[ToolDefinition]) -> Result<()> {
+    if let Some(ToolDefinition::Provider(tool)) = tools.iter().find(|tool| matches!(tool, ToolDefinition::Provider(_)))
+    {
+        return Err(Error::msg(format!(
+            "The Laravel Cloud AI gateway does not support provider tools such as `{}`; use your own tools instead",
+            tool.name()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_classification_input(provider: &str, request: &ClassificationRequest) -> Result<()> {
+    let has_state = request
+        .input
+        .state_value()
+        .is_some_and(|state| state.as_str() != Some(""));
+    if !has_state {
+        return Err(Error::msg(
+            "Cloudflare Clef 2 needs text or structured data to classify, not attachments alone",
+        ));
+    }
+
+    for attachment in request.input.attachments() {
+        if !matches!(attachment.source, AttachmentSource::Base64 { .. }) {
+            return Err(UnsupportedAttachment::unprocessable(
+                provider,
+                "The Laravel Cloud AI gateway does not support remote file URLs. Attach the file contents instead.",
+            ));
+        }
+        if !matches!(
+            attachment.media_type.as_str(),
+            "image/png" | "image/jpeg" | "image/webp"
+        ) {
+            return Err(Error::msg(format!(
+                "Cloudflare Clef 2 can't classify `{}` files; attach PNG, JPEG, or WebP images",
+                attachment.media_type
+            )));
         }
     }
     Ok(())
