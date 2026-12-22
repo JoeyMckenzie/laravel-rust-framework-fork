@@ -15,6 +15,7 @@ use super::Section;
 /// | --- | --- | --- |
 /// | `socket` | `LARAVEL_CLOUD_LOG_SOCKET` | `unix:///tmp/cloud-init.sock` |
 /// | `error_monitoring` | `LARAVEL_CLOUD_ERROR_MONITORING` | `None` |
+/// | `command_uuid` | `LARAVEL_CLOUD_COMMAND_UUID` | `None` |
 ///
 /// The [`laravel-cloud-socket`](super::logging::LogChannel::laravel_cloud_socket) log channel
 /// writes JSON log lines to this socket.
@@ -28,6 +29,10 @@ pub struct Cloud {
     /// server errors and panics record their stack traces even when `APP_DEBUG` is off.
     #[env("LARAVEL_CLOUD_ERROR_MONITORING")]
     pub error_monitoring: Option<ErrorMonitoring>,
+    /// The ID of the command that Laravel Cloud started this process to run, such as
+    /// `comm-0197d1b0-7e5c-7a1f-9c43-2b6f0e8d4a11`, or `None` for any other process.
+    #[env("LARAVEL_CLOUD_COMMAND_UUID")]
+    pub command_uuid: Option<String>,
 }
 
 /// The error monitoring settings that Laravel Cloud sets as JSON in
@@ -45,6 +50,9 @@ pub struct ErrorMonitoring {
     /// The request headers that reports redact. Defaults to `Authorization`, `Cookie`,
     /// `Proxy-Authorization`, `X-CSRF-TOKEN`, and `X-XSRF-TOKEN`.
     pub redact_headers: Vec<String>,
+    /// The console command arguments and options that reports redact. Defaults to `token`,
+    /// `password`, `key`, and `secret`.
+    pub redact_command_input_fields: Vec<String>,
 }
 
 impl Default for ErrorMonitoring {
@@ -60,6 +68,7 @@ impl Default for ErrorMonitoring {
             ]
             .map(str::to_owned)
             .to_vec(),
+            redact_command_input_fields: ["token", "password", "key", "secret"].map(str::to_owned).to_vec(),
         }
     }
 }
