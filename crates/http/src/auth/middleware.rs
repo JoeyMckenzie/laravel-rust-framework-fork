@@ -1,16 +1,79 @@
+use std::any::TypeId;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use http::request::Parts;
 use http::{Method, StatusCode};
 
 use super::{Auth, AuthCache, Authenticatable, INTENDED, Registry, RequestGuard, RequestUser};
+use crate::cookie::EncryptCookies;
 use crate::error::{Error, Result};
-use crate::http::{Middleware, Next, Redirect, Request, Response};
+use crate::http::{ChainLayer, Middleware, MiddlewareConfig, MiddlewareGroup, Next, Redirect, Request, Response};
 use crate::routing::url::route_to;
+use crate::session::{PreventRequestForgery, StartSession};
 
-/// Middleware that lets through only users the session guard logged in.
+impl MiddlewareConfig {
+    /// Let a single-page app use its session on `api` routes. Requests with the session or
+    /// remember cookie run the `web` group's cookie, session, and CSRF middleware first.
+    /// Requests with an `Authorization` header or `Sec-Fetch-Site: cross-site` stay stateless.
+    pub fn stateful_api(&mut self) -> &mut Self {
+        self.stateful_api = true;
+        self
+    }
+
+    pub(crate) fn api_group(&self, excluded: &[TypeId]) -> MiddlewareGroup {
+        let mut group = self.api.without(excluded);
+        if self.stateful_api {
+            let chain = self
+                .web
+                .route_chain(&[
+                    TypeId::of::<EncryptCookies>(),
+                    TypeId::of::<StartSession>(),
+                    TypeId::of::<PreventRequestForgery>(),
+                ])
+                .expect(
+                    "`stateful_api()` needs EncryptCookies, StartSession, and PreventRequestForgery in the `web` group",
+                );
+            group.prepend(StatefulApi(chain));
+        }
+        group
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StatefulGuest;
+
+struct StatefulApi(ChainLayer);
+
+impl StatefulApi {
+    fn uses_session(request: &Request) -> bool {
+        if request.headers().contains_key(http::header::AUTHORIZATION)
+            || request.header("sec-fetch-site") == Some("cross-site")
+        {
+            return false;
+        }
+        let config = request.shared_config();
+        crate::cookie::parse(request.headers())
+            .any(|cookie| cookie.name() == config.session.cookie || cookie.name() == super::guard::COOKIE)
+    }
+}
+
+impl Middleware for StatefulApi {
+    async fn handle(&self, mut request: Request, next: Next) -> Result<Response> {
+        if Self::uses_session(&request) {
+            return Ok(next.through(&self.0).run(request).await);
+        }
+        request.extensions_mut().insert(StatefulGuest);
+        Ok(next.run(request).await)
+    }
+}
+
+/// Middleware that requires an authenticated user. When you enable personal access tokens in
+/// `with_auth`, it accepts bearer tokens on `api` routes and sends a `WWW-Authenticate: Bearer`
+/// challenge to guests. If the client sent a rejected bearer token, the challenge includes
+/// `error="invalid_token"`.
 ///
 /// It sends a guest to the handler marked [`#[laravel::auth::page(login)]`](macro@super::page). For a `GET`
 /// request, the session remembers the page for [`Redirect::intended`]. A request that expects
@@ -36,7 +99,7 @@ impl Middleware for Authenticate {
             return Ok(next.run(request).await);
         }
 
-        Err(unauthenticated())
+        Err(reject_guest(request.parts()))
     }
 }
 
@@ -51,6 +114,31 @@ struct Unauthenticated;
 #[track_caller]
 pub fn unauthenticated() -> Error {
     Error::new(401, Unauthenticated)
+}
+
+/// A request guard supplies its own challenge, even when the application also accepts personal access tokens.
+#[track_caller]
+pub(super) fn reject_guest(parts: &Parts) -> Error {
+    #[cfg(feature = "database")]
+    if parts.extensions.get::<super::ErasedGuestUser>().is_none()
+        && built_registry(parts).is_some_and(|registry| registry.accepts_tokens(&parts.extensions))
+    {
+        let challenge = match crate::http::request::bearer_token(&parts.headers) {
+            Some(_) => r#"Bearer error="invalid_token""#,
+            None => "Bearer",
+        };
+
+        return unauthenticated().with_header(http::header::WWW_AUTHENTICATE, challenge);
+    }
+
+    #[cfg(not(feature = "database"))]
+    let _ = parts;
+
+    unauthenticated()
+}
+
+fn built_registry(parts: &Parts) -> Option<Arc<Registry>> {
+    super::services(&parts.extensions).ok()?.built::<Registry>()
 }
 
 /// Marks a redirect that [`redirect_guest`] built for an unauthenticated request, so broadcast
@@ -68,11 +156,7 @@ pub(crate) fn redirect_guest(
     if request.expects_json() {
         return None;
     }
-    let login = super::services(&request.parts().extensions)
-        .ok()?
-        .built::<Registry>()?
-        .pages
-        .login?;
+    let login = built_registry(request.parts())?.pages.login?;
 
     remember_intended(request);
     let redirect = route_to(login.handler, ()).map(Redirect::to);
@@ -440,7 +524,7 @@ impl Middleware for RequireVerifiedEmail {
 
         let notice = match registry.guard()?.email_verified(&request).await? {
             Some(true) => return Ok(next.run(request).await),
-            None => return Err(unauthenticated()),
+            None => return Err(reject_guest(request.parts())),
             Some(false) => registry.pages.verification_notice.filter(|_| !request.expects_json()),
         };
         let Some(notice) = notice else {

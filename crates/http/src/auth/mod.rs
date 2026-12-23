@@ -8,6 +8,8 @@ pub mod pages;
 mod policy;
 mod redirect;
 mod request;
+#[cfg(feature = "database")]
+mod tokens;
 mod verification;
 
 use std::any::{Any, type_name};
@@ -34,6 +36,11 @@ pub use self::pages::Pages;
 #[doc(hidden)]
 pub use self::pages::{__Page, __PageKind};
 pub use self::policy::{Ability, Access, Authorizable, Decision};
+#[cfg(feature = "database")]
+#[doc(hidden)]
+pub use self::tokens::{Credential, PresetScopes, TokenInsert, TokenStore};
+#[cfg(feature = "database")]
+pub use self::tokens::{NewAccessToken, PendingAccessToken, PersonalAccessToken, RequireScopes, Scopes, TokenConfig};
 #[doc(hidden)]
 pub use self::verification::__VerifiedUser;
 #[doc(hidden)]
@@ -280,6 +287,16 @@ pub trait Authenticatable: Clone + Send + Sync + 'static {
 
     /// The token that the user's remember cookies hold, if the user has one.
     fn remember_token(&self) -> Option<&str>;
+
+    /// Whether the current request's personal access token grants `scope` to this user.
+    ///
+    /// For browser sessions, requests without a token, or calls outside a request, this returns
+    /// `true` so policies can check `user.token_can("orders:update")` for both web and API
+    /// requests.
+    #[must_use]
+    fn token_can(&self, scope: impl AsRef<str>) -> bool {
+        guard::user_token_can(self, scope.as_ref())
+    }
 }
 
 /// Finds and updates an application's users, for a guard.
@@ -544,6 +561,8 @@ pub trait RequestGuard: Send + Sync + 'static {
 #[derive(Default)]
 pub struct AuthConfig {
     guard: Option<Arc<dyn ErasedGuard>>,
+    #[cfg(feature = "database")]
+    tokens: Option<TokenConfig>,
     marks: pages::Marks,
     remember_for: Option<Duration>,
 }
@@ -575,6 +594,13 @@ impl AuthConfig {
             verified: verification::verified_of::<P::User>(),
         }));
         self
+    }
+
+    /// Accept personal access tokens for the session guard's users on routes in the `api` group.
+    /// Call [`TokenConfig::prefix`] on the returned settings to give new tokens a recognizable prefix.
+    #[cfg(feature = "database")]
+    pub fn tokens(&mut self) -> &mut TokenConfig {
+        self.tokens.get_or_insert_with(TokenConfig::default)
     }
 
     /// Sets how long the session guard's remember cookie lasts, such as `30.days()`. The default is
@@ -646,12 +672,18 @@ impl AuthConfigInternals for AuthConfig {
         if !self.marks.conflicts.is_empty() {
             return Err(self.marks.conflicts);
         }
+        #[cfg(feature = "database")]
+        if self.tokens.is_some() && self.guard.is_none() {
+            return Err(vec!["personal access tokens need a user provider: register `auth.session::<Users>()` alongside `auth.tokens()`".into()]);
+        }
 
         let verifies_emails = self.guard.as_ref().is_some_and(|guard| guard.verifies_emails());
         let problems = self.marks.pages.check_verification(verifies_emails);
 
         let registry = Registry {
             guard: self.guard,
+            #[cfg(feature = "database")]
+            tokens: self.tokens,
             pages: self.marks.pages,
             remember_for: self.remember_for.unwrap_or(guard::DEFAULT_REMEMBER_LIFETIME),
         };
@@ -673,6 +705,8 @@ impl fmt::Debug for AuthConfig {
 /// The session guard, if the application has one, and the marked pages, as the container holds them.
 pub struct Registry {
     guard: Option<Arc<dyn ErasedGuard>>,
+    #[cfg(feature = "database")]
+    tokens: Option<TokenConfig>,
     pub pages: Pages,
     remember_for: Duration,
 }
@@ -708,7 +742,47 @@ impl Registry {
             .ok_or_else(|| crate::error::fail("there's no session guard: register one with `with_auth`"))
     }
 
-    fn session_guard(&self, request: &Request) -> Option<&Arc<dyn ErasedGuard>> {
+    #[cfg(feature = "database")]
+    fn tokens<U: Authenticatable>(&self) -> Result<&TokenConfig> {
+        let config = self.tokens.as_ref().ok_or_else(|| {
+            crate::error::fail("personal access tokens are off: turn them on with `auth.tokens()` in `with_auth`")
+        })?;
+        if self.find::<U>().is_none() {
+            return Err(crate::error::fail(format!(
+                "personal access tokens belong to the session guard's users, not `{}`",
+                type_name::<U>()
+            )));
+        }
+        Ok(config)
+    }
+
+    #[cfg(feature = "database")]
+    fn accepts_tokens(&self, extensions: &http::Extensions) -> bool {
+        use crate::routing::{CurrentRoute, Group};
+        if self.tokens.is_none() {
+            return false;
+        }
+        let group = extensions
+            .get::<CurrentRoute>()
+            .and_then(CurrentRoute::group)
+            .or_else(|| {
+                crate::context::Context::with_current(|context| {
+                    context
+                        .request()?
+                        .current_route()?
+                        .downcast_ref::<CurrentRoute>()?
+                        .group()
+                })
+                .flatten()
+            });
+        group == Some(Group::Api)
+    }
+
+    fn request_guard(&self, request: &Request) -> Option<&Arc<dyn ErasedGuard>> {
+        #[cfg(feature = "database")]
+        if self.accepts_tokens(&request.parts().extensions) {
+            return self.guard.as_ref();
+        }
         request.extension::<crate::session::Session>()?;
         self.guard.as_ref()
     }
@@ -723,7 +797,7 @@ impl Identify for Registry {
             if let Some(user) = request.extension::<ErasedRequestUser>() {
                 return Ok(Some(format!("{}:{}", user.user_type, user.id)));
             }
-            let Some(guard) = self.session_guard(request) else {
+            let Some(guard) = self.request_guard(request) else {
                 return Ok(None);
             };
 
@@ -741,7 +815,7 @@ impl Identify for Registry {
                     None => false,
                 });
             }
-            if let Some(guard) = self.session_guard(request) {
+            if let Some(guard) = self.request_guard(request) {
                 return guard.check_password(request, password).await;
             }
             if request.extension::<ErasedGuestUser>().is_some() {
@@ -767,6 +841,9 @@ fn no_session_guard<U>() -> crate::error::Error {
 pub(crate) trait ErasedGuard: Any + Send + Sync {
     /// Whether the request's user is logged in, after logging them in from a remember cookie.
     fn authenticated<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<bool>>;
+
+    #[cfg(feature = "database")]
+    fn scopes<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<Option<Scopes>>>;
 
     /// The name of the guard's user type.
     fn user_type(&self) -> &'static str;
@@ -813,7 +890,7 @@ pub async fn user_id(request: &Request) -> Result<Option<(serde_json::Value, &'s
 
         return Ok(Some((user.id.clone(), column)));
     }
-    if let Some(guard) = registry.session_guard(request) {
+    if let Some(guard) = registry.request_guard(request) {
         return Ok(guard.user_id(request).await?.map(|id| (id, guard.id_column())));
     }
     if request.extension::<ErasedGuestUser>().is_some() {
@@ -832,7 +909,7 @@ pub async fn user_id(request: &Request) -> Result<Option<(serde_json::Value, &'s
 pub async fn __authenticated(request: &Request) -> Result<bool> {
     match crate::http::identity::user_key(request).await? {
         Some(_) => Ok(true),
-        None => Err(middleware::unauthenticated()),
+        None => Err(middleware::reject_guest(request.parts())),
     }
 }
 
