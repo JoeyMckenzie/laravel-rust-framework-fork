@@ -457,6 +457,8 @@ pub(crate) fn map_http_error(provider: &str, api_key: Option<&str>, response: &R
         .and_then(|v| {
             v.pointer("/error/message")
                 .or_else(|| v.get("message"))
+                .or_else(|| v.pointer("/detail/message"))
+                .or_else(|| v.get("detail"))
                 .and_then(Value::as_str)
         })
         .unwrap_or_else(|| response_text(response, &body));
@@ -484,9 +486,10 @@ pub(crate) fn map_http_error(provider: &str, api_key: Option<&str>, response: &R
     if let Some(code) = parsed.as_ref().and_then(|v| {
         v.pointer("/error/type")
             .or_else(|| v.pointer("/error/code"))
+            .or_else(|| v.pointer("/detail/error_type"))
             .and_then(Value::as_str)
     }) {
-        err = err.with_code(code);
+        err = err.with_code(redact_api_key(code, api_key));
     }
     Error::from(err)
 }

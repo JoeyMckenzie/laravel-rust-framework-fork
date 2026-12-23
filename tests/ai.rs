@@ -1267,6 +1267,40 @@ async fn streams_that_fail_partway_run_on_error_instead_of_on_finish_or_on_abort
 }
 
 #[tokio::test]
+async fn typesafe_errors_expose_the_detail_message_and_error_type() {
+    test_app()
+        .scope(async || {
+            for (status, detail, message, code) in [
+                (
+                    400,
+                    json!({"error_type": "api_usage_error", "message": "Unknown model: jev-1.14"}),
+                    "Unknown model: jev-1.14",
+                    Some("api_usage_error"),
+                ),
+                (404, json!("Not Found"), "Not Found", None),
+            ] {
+                let _http = client::fake()
+                    .with(
+                        "https://api.typesafe.ai/v1/systemone",
+                        client::response().status(status).json(json!({"detail": detail})),
+                    )
+                    .prevent_stray_requests();
+
+                let error = ai::classify("I was charged twice.")
+                    .decide("Is this about billing?")
+                    .provider(laravel::config::ai::TypeSafe::with_api_key("ts-test-key"))
+                    .await
+                    .unwrap_err();
+                let error = error.downcast_ref::<ai::ProviderError>().unwrap();
+                assert_eq!(error.message, message);
+                assert_eq!(error.code.as_deref(), code);
+                assert_eq!(error.status, Some(status));
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn provider_errors_redact_an_api_key_that_the_provider_quotes() {
     const KEY: &str = "gsk-6d7e8f9a0b1c";
     let quoted = json!({ "type": "error", "error": { "message": format!("Invalid API Key: {KEY}") } });
