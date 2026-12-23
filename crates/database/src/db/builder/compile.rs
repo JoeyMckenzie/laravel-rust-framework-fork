@@ -1375,9 +1375,9 @@ impl Compiler<'_> {
         match (self.driver, &value.0) {
             (Driver::Postgres, ExprKind::Value(value)) => self.bind(Value::Json(Some(value.to_encoded_json()?))),
             (Driver::Postgres, _) => {
-                self.sql.push_str("to_jsonb(");
+                self.sql.push_str("coalesce(to_jsonb(");
                 self.expr(value)?;
-                self.sql.push(')');
+                self.sql.push_str("), 'null'::jsonb)");
             }
             (Driver::Sqlite, ExprKind::Value(value)) => {
                 self.sql.push_str("json(");
