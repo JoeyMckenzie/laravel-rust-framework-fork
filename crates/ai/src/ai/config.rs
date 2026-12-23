@@ -1340,7 +1340,7 @@ impl Default for TypeSafe {
             api_key: None,
             base_url: "https://api.typesafe.ai/v1".to_owned(),
             headers: BTreeMap::new(),
-            classification_model: "jev-1.14".to_owned(),
+            classification_model: "jev-1.14.0".to_owned(),
         }
     }
 }

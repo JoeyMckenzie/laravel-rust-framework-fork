@@ -4774,7 +4774,7 @@ async fn laravel_cloud_classification_sends_clef_criteria_to_the_clef_route() {
                 )
                 .prevent_stray_requests();
 
-            for model in ["cloudflare/clef-2", "jev-1.14"] {
+            for model in ["cloudflare/clef-2", "jev-1.14.0"] {
                 ai::classify("I want my money back")
                     .boolean_with(
                         "refund",
@@ -5610,11 +5610,10 @@ async fn classification_wire_formats_events_and_failover() {
                     ),
             )
             .with(
-                "https://api.typesafe.ai/v1/evaluate",
+                "https://api.typesafe.ai/v1/systemone",
                 client::response().json(json!({
-                    "model": "jev-1.14",
                     "answers": {
-                        "safe": { "type": "boolean", "probability": 0.97, "confidence": 0.94 }
+                        "safe": { "type": "noul", "noul": 0.97, "confidence": 0.94 }
                     },
                     "usage": { "input_tokens": 64, "output_tokens": 0 }
                 })),
@@ -5660,8 +5659,23 @@ async fn classification_wire_formats_events_and_failover() {
             .await
             .unwrap();
         assert_eq!(ts.provider, "typesafe");
-        assert_eq!(ts.model, "jev-1.14");
+        assert_eq!(ts.model, "jev-1.14.0");
         assert!(ts.boolean("safe").unwrap().is_true_above(0.95));
+
+        let sent = http.sent();
+        assert_eq!(sent[1].header("typesafe-danger-zone-images"), Some("true"));
+        let body: Value = serde_json::from_slice(sent[1].body()).unwrap();
+        assert_eq!(body["model"], "jev-1.14.0");
+        assert_eq!(
+            body["state"]["input"],
+            json!({"input": "Check this upload", "context": {"user_id": 7}})
+        );
+        assert!(body.get("images").is_none());
+        let reference = body["state"]["images"][0].as_str().unwrap();
+        assert_eq!(
+            body["assets"][reference],
+            json!({"type": "image", "format": "png", "data_base64": "iVBORw=="})
+        );
 
         // 3. Failover from Laravel Cloud (503) to Gemini Decisions API
         let gem = ai::classify("Urgent outage!")
@@ -5676,9 +5690,118 @@ async fn classification_wire_formats_events_and_failover() {
 
         events_fake.assert_dispatched_times::<ai::events::Classifying>(3);
         events_fake.assert_dispatched_times::<ai::events::Classified>(3);
+        events_fake.assert_dispatched_times::<ai::events::ClassificationFailed>(0);
         http.assert_sent_count(4);
     })
     .await;
+}
+
+#[tokio::test]
+async fn classification_failure_reports_usage_when_an_answer_is_missing() {
+    test_app()
+        .scope(async || {
+            let events = laravel::event::fake();
+            let _http = client::fake()
+                .with(
+                    "https://gateway.laravel.cloud/*",
+                    client::response().json(json!({
+                        "answers": {"billing": {"type": "noul", "noul": 0.98}},
+                        "usage": {"input_tokens": 120, "output_tokens": 3}
+                    })),
+                )
+                .prevent_stray_requests();
+
+            let error = ai::classify("I was charged twice.")
+                .boolean("billing", "Is this about billing?")
+                .boolean("urgent", "Is this urgent?")
+                .provider(LaravelCloud::with_api_key("lc-test-key"))
+                .await
+                .unwrap_err();
+
+            let usage = Some(Usage {
+                input_tokens: 120,
+                output_tokens: 3,
+                ..Usage::default()
+            });
+            assert_eq!(error.downcast_ref::<ai::ProviderError>().unwrap().usage, usage);
+            let failed = events.dispatched::<ai::events::ClassificationFailed>();
+            assert_eq!(failed.len(), 1);
+            assert_eq!(
+                failed[0].invocation_id,
+                events.dispatched::<ai::events::Classifying>()[0].invocation_id
+            );
+            assert_eq!(failed[0].question_count, 2);
+            assert_eq!(failed[0].error, error.to_string());
+            assert_eq!(failed[0].usage, usage);
+            events.assert_dispatched_times::<ai::events::Classified>(0);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn classification_failure_identifies_the_last_provider_without_inventing_usage() {
+    test_app()
+        .scope(async || {
+            let events = laravel::event::fake();
+            let http = client::fake()
+                .with("https://gateway.laravel.cloud/*", client::response().status(503))
+                .with("https://api.typesafe.ai/v1/systemone", client::response().status(500))
+                .prevent_stray_requests();
+
+            let error = ai::classify("I was charged twice.")
+                .decide("Is this about billing?")
+                .provider(ai::failover([
+                    ProviderTarget::from(LaravelCloud::with_api_key("lc-test-key")),
+                    ProviderTarget::from(laravel::config::ai::TypeSafe::with_api_key("ts-test-key")),
+                ]))
+                .await
+                .unwrap_err();
+
+            http.assert_sent_count(2);
+            let sent = http.sent();
+            assert_eq!(sent[1].header("typesafe-danger-zone-images"), None);
+            let body: Value = serde_json::from_slice(sent[1].body()).unwrap();
+            assert_eq!(body["state"], "I was charged twice.");
+            assert!(body.get("assets").is_none());
+            let failed = events.dispatched::<ai::events::ClassificationFailed>();
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].provider, "typesafe");
+            assert_eq!(failed[0].model, "jev-1.14.0");
+            assert_eq!(failed[0].error, error.to_string());
+            assert_eq!(failed[0].usage, None);
+        })
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TYPESAFE_API_KEY and live network access"]
+async fn classification_live_typesafe() {
+    let provider = laravel::config::ai::TypeSafe::with_api_key(std::env::var("TYPESAFE_API_KEY").unwrap());
+    test_app()
+        .scope(async || {
+            let billing = ai::classify("I was charged twice for the same order.")
+                .decide("Is this a billing issue?")
+                .provider(provider.clone())
+                .await
+                .unwrap();
+            assert!(billing.is_true());
+            assert_eq!(billing.model, "jev-1.14.0");
+            assert!(billing.usage.input_tokens > 0);
+
+            for (image, red) in [
+                (include_bytes!("fixtures/red.png").as_slice(), true),
+                (include_bytes!("fixtures/blue.png").as_slice(), false),
+            ] {
+                let answer = ai::classify("Check this upload")
+                    .attach(ai::Attachment::from_bytes(image, "image/png"))
+                    .decide("Is the image mostly red?")
+                    .provider(provider.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(answer.is_true(), red, "probability: {}", answer.probability);
+            }
+        })
+        .await;
 }
 
 #[tokio::test]

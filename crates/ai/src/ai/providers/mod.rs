@@ -16,7 +16,7 @@ pub(crate) use laravel_cloud::LaravelCloudProvider;
 pub(crate) use openai::OpenAiProvider;
 pub(crate) use openai_compatible::OpenAiCompatibleProvider;
 pub(crate) use typesafe::{
-    TypeSafeProvider, encode_evaluate_body, encode_questions, parse_classification_response, send_evaluate_request,
+    TypeSafeProvider, classification_body, encode_questions, parse_classification_response, send_classification_request,
 };
 pub(crate) use xai::XaiProvider;
 
